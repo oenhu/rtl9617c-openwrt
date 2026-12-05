@@ -1,0 +1,195 @@
+From: oenhu <i@untu.info>
+Subject: wifi: rtw89: select PT1570 OEM tables from existing profiles
+
+Select the June 2026 tables automatically on PT1570-H10-CU 2.5G
+radios with an existing matching OEM profile in the Wi-Fi calibration
+cell. Keep the existing tables for standard factory images.
+
+Keep the decision in OpenWrt and accept the optional trailing profile
+metadata already used by deployed PT1570 factory images. Allow an
+explicit module option to override the automatic choice.
+
+Signed-off-by: oenhu <i@untu.info>
+---
+--- a/drivers/net/wireless/realtek/rtw89/core.c
++++ b/drivers/net/wireless/realtek/rtw89/core.c
+@@ -2,6 +2,7 @@
+ /* Copyright(c) 2019-2020  Realtek Corporation
+  */
+ #include <linux/ip.h>
++#include <linux/of.h>
+ #include <linux/sort.h>
+ #include <linux/udp.h>
+ 
+@@ -15,6 +16,7 @@
+ #include "phy.h"
+ #include "ps.h"
+ #include "reg.h"
++#include "rtw89_factory.h"
+ #include "sar.h"
+ #include "ser.h"
+ #include "txrx.h"
+@@ -25,6 +27,25 @@
+ static bool rtw89_disable_ps_mode;
+ module_param_named(disable_ps_mode, rtw89_disable_ps_mode, bool, 0644);
+ MODULE_PARM_DESC(disable_ps_mode, "Set Y to disable low power mode");
++
++static int pt1570_oem_2026_tables = -1;
++module_param(pt1570_oem_2026_tables, int, 0444);
++MODULE_PARM_DESC(pt1570_oem_2026_tables,
++		 "PT1570 RF tables: -1=auto, 0=default, 1=June 2026 OEM");
++
++bool rtw89_use_pt1570_oem_2026_tables(const struct rtw89_factory_cal *cal,
++					 u8 fem_type)
++{
++	if (!of_machine_is_compatible("youhua,pt1570-h10-cu-2p5g"))
++		return false;
++
++	if (pt1570_oem_2026_tables != -1)
++		return pt1570_oem_2026_tables == 1;
++
++	return cal && cal->pt1570_rf_profile == RTW89_PT1570_RF_PROFILE_OEM_2026 &&
++	       cal->pt1570_fem_type == fem_type;
++}
++EXPORT_SYMBOL(rtw89_use_pt1570_oem_2026_tables);
+ 
+ #define RTW89_DEF_CHAN(_freq, _hw_val, _flags, _band)	\
+ 	{ .center_freq = _freq, .hw_value = _hw_val, .flags = _flags, .band = _band, }
+--- a/drivers/net/wireless/realtek/rtw89/core.h
++++ b/drivers/net/wireless/realtek/rtw89/core.h
+@@ -8261,6 +8261,8 @@
+ 					struct ieee80211_sta *sta);
+ void rtw89_vif_type_mapping(struct rtw89_vif_link *rtwvif_link, bool assoc);
+ int rtw89_chip_info_setup(struct rtw89_dev *rtwdev);
++bool rtw89_use_pt1570_oem_2026_tables(const struct rtw89_factory_cal *cal,
++					 u8 fem_type);
+ void rtw89_chip_cfg_txpwr_ul_tb_offset(struct rtw89_dev *rtwdev,
+ 				       struct rtw89_vif_link *rtwvif_link);
+ bool rtw89_legacy_rate_to_bitrate(struct rtw89_dev *rtwdev, u8 legacy_rate, u16 *bitrate);
+--- a/drivers/net/wireless/realtek/rtw89/rtw89_factory.c
++++ b/drivers/net/wireless/realtek/rtw89/rtw89_factory.c
+@@ -18,6 +18,8 @@
+ #define RTW89_FACTORY_CAL_OFF_MAC	0x42
+ #define RTW89_FACTORY_CAL_OFF_DIFF	0x48
+ #define RTW89_FACTORY_CAL_OFF_BW_DIFF	0xac
++#define RTW89_FACTORY_CAL_OFF_PT1570	0x11c
++#define RTW89_FACTORY_PT1570_LEN		6
+ 
+ static int rtw89_factory_nvmem_read(struct rtw89_dev *rtwdev, const char *name,
+ 				    u8 **buf, size_t *len)
+@@ -49,6 +51,13 @@
+ 		return;
+ 
+ 	cal->valid = true;
++
++	/* The June 2026 profile is optional trailing metadata in PT1570 cells. */
++	if (len >= RTW89_FACTORY_CAL_OFF_PT1570 + RTW89_FACTORY_PT1570_LEN &&
++	    !memcmp(blk + RTW89_FACTORY_CAL_OFF_PT1570, "PT57", 4)) {
++		cal->pt1570_rf_profile = blk[RTW89_FACTORY_CAL_OFF_PT1570 + 4];
++		cal->pt1570_fem_type = blk[RTW89_FACTORY_CAL_OFF_PT1570 + 5];
++	}
+ 
+ 	cal->gain_valid = false;
+ 	for (i = 0; i < 5; i++) {
+--- a/drivers/net/wireless/realtek/rtw89/rtw89_factory.h
++++ b/drivers/net/wireless/realtek/rtw89/rtw89_factory.h
+@@ -4,6 +4,8 @@
+ #define __RTW89_FACTORY_H__
+ 
+ #include "core.h"
++
++#define RTW89_PT1570_RF_PROFILE_OEM_2026	1
+ 
+ #define RTW89_FACTORY_PATH_NUM		2
+ #define RTW89_FACTORY_TSSI_CCK_NUM	6
+@@ -18,6 +20,8 @@
+ 	bool valid;
+ 	bool gain_valid;
+ 	bool tssi_valid;
++	u8 pt1570_rf_profile;
++	u8 pt1570_fem_type;
+ 	u8 mac[ETH_ALEN];
+ 	u8 xtal;
+ 	u8 thermal[RTW89_FACTORY_PATH_NUM];
+--- a/drivers/net/wireless/realtek/rtw89/rtw8852c.c
++++ b/drivers/net/wireless/realtek/rtw89/rtw8852c.c
+@@ -706,6 +706,9 @@
+ 	memcpy(efuse->uuid, map->u.uuid, sizeof(efuse->uuid));
+ }
+ 
++static const struct rtw89_chip_variant rtw8852c_ap_variant;
++static const struct rtw89_chip_variant rtw8852c_pt1570_oem_2026_variant;
++
+ static int rtw8852c_read_efuse(struct rtw89_dev *rtwdev, u8 *log_map,
+ 			       enum rtw89_efuse_block block)
+ {
+@@ -741,6 +744,14 @@
+ 		rtw89_factory_fill_efuse(efuse, cal);
+ 		rtw89_factory_fill_gain(rtwdev, cal);
+ 		rtw89_factory_fill_tssi(rtwdev, cal);
++	}
++
++	if (rtwdev->variant == &rtw8852c_ap_variant &&
++	    efuse->rfe_type == 54 &&
++	    rtw89_use_pt1570_oem_2026_tables(cal, 0xee)) {
++		rtwdev->variant = &rtw8852c_pt1570_oem_2026_variant;
++		rtw89_info(rtwdev,
++			   "PT1570: June 2026 OEM RF tables (RFE54/RTK66587_BPF)\n");
+ 	}
+ 
+ 	return 0;
+@@ -3481,6 +3492,14 @@
+ 			   rtw8852c_dle_mem_usb2,
+ 			   rtw8852c_dle_mem_usb3,
+ 			   NULL},
++};
++
++static const struct rtw89_chip_variant rtw8852c_pt1570_oem_2026_variant = {
++	.ap_fw = true,
++	.fw_def_override = &rtw8852c_ap_fw_def,
++	.qta_def_override = &rtw8852c_ap_qta_def,
++	.rfe_tables = &rtw89_8852c_pt1570_oem_2026_tables,
++	.n_rfe_tables = 1,
+ };
+ 
+ static const struct rtw89_chip_variant rtw8852c_ap_variant = {
+--- a/drivers/net/wireless/realtek/rtw89/rtw8192xb.c
++++ b/drivers/net/wireless/realtek/rtw89/rtw8192xb.c
+@@ -564,6 +564,8 @@
+ 	}
+ }
+ 
++static const struct rtw89_chip_variant rtw8192xb_pt1570_oem_2026_variant;
++
+ static int rtw8192xb_read_efuse(struct rtw89_dev *rtwdev, u8 *log_map,
+ 				enum rtw89_efuse_block block)
+ {
+@@ -588,6 +590,14 @@
+ 		rtw89_factory_fill_efuse(efuse, cal);
+ 		rtw89_factory_fill_gain(rtwdev, cal);
+ 		rtw89_factory_fill_tssi(rtwdev, cal);
++	}
++
++	if (rtwdev->variant == &rtw8192xb_ap_variant &&
++	    efuse->rfe_type == 50 &&
++	    rtw89_use_pt1570_oem_2026_tables(cal, 0x11)) {
++		rtwdev->variant = &rtw8192xb_pt1570_oem_2026_variant;
++		rtw89_info(rtwdev,
++			   "PT1570: June 2026 OEM RF tables (RFE50/PON_2G)\n");
+ 	}
+ 
+ 	return 0;
+@@ -2937,6 +2947,13 @@
+ 	.btc_wl_s1_standby	= rtw8192xb_btc_wl_s1_standby,
+ 	.btc_set_wl_rx_gain	= rtw8192xb_btc_set_wl_rx_gain,
+ 	.btc_set_policy		= rtw89_btc_set_policy_v1,
++};
++
++static const struct rtw89_chip_variant rtw8192xb_pt1570_oem_2026_variant = {
++	.ap_fw = true,
++	.qta_def_override = &rtw8192xb_ap_qta_def,
++	.rfe_tables = &rtw89_8192xb_pt1570_oem_2026_tables,
++	.n_rfe_tables = 1,
+ };
+ 
+ const struct rtw89_chip_variant rtw8192xb_ap_variant = {
